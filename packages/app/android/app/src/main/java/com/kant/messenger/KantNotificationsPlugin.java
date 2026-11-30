@@ -53,6 +53,33 @@ public class KantNotificationsPlugin extends Plugin {
         call.resolve();
     }
 
+    /**
+     * Take down the notification for one conversation (same tag as notify), e.g.
+     * because the person just opened that chat. Without this a read message's
+     * notification stayed in the shade for the user to swipe away by hand.
+     */
+    @PluginMethod
+    public void cancel(PluginCall call) {
+        String tag = call.getString("tag");
+        if (tag == null) {
+            call.reject("tag is required");
+            return;
+        }
+        KantNotifications.cancel(getContext(), tag.hashCode());
+        call.resolve();
+    }
+
+    /**
+     * Take down the generic "New message — tap to open" notification. The app
+     * is connected, so whatever was waiting has arrived (or is arriving) and is
+     * announced with the sender's name; the placeholder has done its job.
+     */
+    @PluginMethod
+    public void clearWake(PluginCall call) {
+        KantNotifications.cancel(getContext(), KantNotifications.WAKE_ID);
+        call.resolve();
+    }
+
     /** Current POST_NOTIFICATIONS state, without prompting. */
     @PluginMethod
     public void checkPermission(PluginCall call) {

@@ -13,7 +13,7 @@ import {
   startDiscovery, enqueue, startQueueRetry,
   sendOnion, pickHops, COVER_TYPE,
   getPendingForContact, dequeue,
-  registerWithRelay, lookupPeers,
+  registerWithRelay, lookupPeers, requestWake,
   registerFileHandler, sendFile, saveFileBlob, getFileBlob,
   ed25519PubToX25519, COMMUNITY_MAX_FILE_SIZE,
   setCoreLogger, burnOPK,
@@ -47,10 +47,11 @@ import { insertByTime } from '../lib/messageOrder';
 import { exportAndroidFile, readFileBytes } from '../lib/fileExport';
 import { canOpenExternally, openExternally } from '../lib/fileActions';
 import { Capacitor } from '@capacitor/core';
-import { showLocalNotification, appIsHidden, ensureNotificationPermission } from '../lib/localNotify';
+import { isAppHidden, onAppVisibilityChange } from '../lib/appVisibility';
+import { showLocalNotification, appIsHidden, ensureNotificationPermission, cancelNotification, clearWakeNotification } from '../lib/localNotify';
 import {
   startBackgroundService, updateBackgroundStatus, stopBackgroundService,
-  onBackgroundStopRequested,
+  onBackgroundStopRequested, onBackgroundKeepAlive, keepAliveDone,
 } from '../lib/backgroundService';
 
 function relayAddrFromCircuit(circuitAddr: string): string | null {
@@ -304,6 +305,36 @@ export function useKant() {
   const foreignLookupRef = useRef<Map<string, { at: number; keys: Set<string>; found: Record<string, string> }>>(new Map());
 
   /**
+   * Persist a message that could not be delivered, and tell the relay to wake
+   * the recipient's device — once per message, never from routine lookups.
+   *
+   * The relay no longer wakes anybody because somebody looked them up (all
+   * online clients do that every 20 s, which used to make a sleeping phone buzz
+   * "New message" about every 40 s with nothing to read). A wake is requested
+   * here, by the one party that knows something is really waiting. The relay
+   * still decides: it holds it back while the device is reachable, and sends at
+   * most one per offline episode, so asking is cheap and a failure is harmless.
+   */
+  async function enqueueUndelivered(item: Parameters<typeof enqueue>[0]): Promise<void> {
+    await enqueue(item);
+    askRelayToWake(item.contactPubkeyHex);
+  }
+
+  const lastWakeAskRef = useRef<Map<string, number>>(new Map());
+  function askRelayToWake(contactHex: string): void {
+    const me = identityRef.current;
+    if (!me || contactHex === AI_CONTACT_PUBKEY) return;
+    const now = Date.now();
+    // A burst of queued messages is one wake, not one request each.
+    if (now - (lastWakeAskRef.current.get(contactHex) ?? 0) < 60_000) return;
+    lastWakeAskRef.current.set(contactHex, now);
+    void requestWake(relayHttpPort, contactHex, activeRelayUrl, me).then(answer => {
+      if (!answer) addLog(`🔔 Wake request for ${contactHex.slice(0, 12)}… could not reach the relay`);
+      else addLog(`🔔 Wake request for ${contactHex.slice(0, 12)}…: ${answer.woke ? 'sent' : `held back (${answer.reason ?? 'no reason'})`}`);
+    });
+  }
+
+  /**
    * Where contacts can be reached now. Our relay answers first (it also asks
    * the relays it federates with); anyone it doesn't know is looked up at the
    * relay they told us they use, so contacts on an unfederated relay are found
@@ -442,12 +473,12 @@ export function useKant() {
       if (shouldAutoLock(hiddenAt, Date.now(), readSecurityPrefs())) { void lock(); return; }
       hiddenAt = null;
     };
-    const onVisibility = () => { if (document.visibilityState === 'hidden') hidden(); else shown(); };
-    document.addEventListener('visibilitychange', onVisibility);
+    // Not document.visibilityState: on Android the page always reads "visible".
+    const stopVisibility = onAppVisibilityChange(() => { if (isAppHidden()) hidden(); else shown(); });
     document.addEventListener('pause', hidden);
     document.addEventListener('resume', shown);
     return () => {
-      document.removeEventListener('visibilitychange', onVisibility);
+      stopVisibility();
       document.removeEventListener('pause', hidden);
       document.removeEventListener('resume', shown);
     };
@@ -970,7 +1001,7 @@ export function useKant() {
       deliveryPendingRef.current.delete(msgId);
       // Keep the exact ciphertext/message id: receiver-side duplicate handling
       // will ACK it without advancing the ratchet twice.
-      void enqueue({ id: msgId, contactPubkeyHex: contact.publicKeyHex, peerCircuitAddr, wirePayload, timestamp: Date.now() });
+      void enqueueUndelivered({ id: msgId, contactPubkeyHex: contact.publicKeyHex, peerCircuitAddr, wirePayload, timestamp: Date.now() });
       setMessages(p => p.map(m => m.id === msgId ? { ...m, status: 'failed' } : m));
       patchThread(contact.publicKeyHex, msgId, { status: 'failed' });
       addLog(`⚠️ No delivery ACK — queued for retry (${contact.nickname ?? contact.publicKeyHex.slice(0, 12)}…)`);
@@ -2400,6 +2431,9 @@ export function useKant() {
           contactAddrRef.current.set(contact.publicKeyHex, peerAddr);
           void updateContactAddr(contact.publicKeyHex, peerAddr);
         }
+        // The relay does not know them: they are offline, and this message waits
+        // for them. That — not the lookup itself — is what justifies waking them.
+        if (!fresh[contact.publicKeyHex]) askRelayToWake(contact.publicKeyHex);
       } catch { /* heartbeat/session retry will make a later attempt */ }
       if (peerAddr) void tryAutoSession(contact, peerAddr);
       return;
@@ -2417,6 +2451,10 @@ export function useKant() {
         peerAddr = fresh[contact.publicKeyHex];
         contactAddrRef.current.set(contact.publicKeyHex, peerAddr);
         void updateContactAddr(contact.publicKeyHex, peerAddr);
+      } else {
+        // Offline: this message cannot be delivered now. Ask for the wake at
+        // once rather than after the dial to a dead address times out.
+        askRelayToWake(contact.publicKeyHex);
       }
     } catch { /* retain the last known route and queue if it fails */ }
     const addrSrc  = contactAddrRef.current.has(contact.publicKeyHex) ? 'live' : (contact.lastCircuitAddr ? 'stored' : 'none');
@@ -2456,7 +2494,7 @@ export function useKant() {
         scheduleDeliveryRetry(id, contact, peerAddr, wire);
         addLog(`📤 transport accepted (${hops.length} hop(s)); waiting for delivery ACK`);
       } else {
-        await enqueue({ id, contactPubkeyHex: contact.publicKeyHex, peerCircuitAddr: peerAddr, wirePayload: wire, timestamp: Date.now() });
+        await enqueueUndelivered({ id, contactPubkeyHex: contact.publicKeyHex, peerCircuitAddr: peerAddr, wirePayload: wire, timestamp: Date.now() });
         addLog(`📥 Queued — no ${nodeRef.current ? 'peer address' : 'node'}`);
         setMessages(p => p.map(m => m.id === id ? { ...m, status: 'failed' } : m));
         patchThread(contact.publicKeyHex, id, { status: 'failed' });
@@ -2485,7 +2523,7 @@ export function useKant() {
       } else {
         addLog(`📥 Queued — send failed: ${e?.message ?? e}`);
         if (contact && wire) {
-          await enqueue({ id, contactPubkeyHex: contact.publicKeyHex, peerCircuitAddr: peerAddr, wirePayload: wire, timestamp: Date.now() });
+          await enqueueUndelivered({ id, contactPubkeyHex: contact.publicKeyHex, peerCircuitAddr: peerAddr, wirePayload: wire, timestamp: Date.now() });
         }
         setMessages(p => p.map(m => m.id === id ? { ...m, status: 'failed' } : m));
         patchThread(contact.publicKeyHex, id, { status: 'failed' });
@@ -2595,14 +2633,14 @@ export function useKant() {
         scheduleDeliveryRetry(opId, contact, peerAddr, wire);
         addLog('✏️ Change sent; waiting for delivery ACK');
       } else {
-        await enqueue({ id: opId, contactPubkeyHex: hex, peerCircuitAddr: peerAddr, wirePayload: wire, timestamp: Date.now() });
+        await enqueueUndelivered({ id: opId, contactPubkeyHex: hex, peerCircuitAddr: peerAddr, wirePayload: wire, timestamp: Date.now() });
         addLog('📥 Change queued — peer not reachable right now');
       }
     } catch (e: any) {
       if ((e as Error).message?.includes('sending chain not yet initialised')) {
         hold();
       } else if (wire) {
-        await enqueue({ id: opId, contactPubkeyHex: hex, peerCircuitAddr: peerAddr, wirePayload: wire, timestamp: Date.now() });
+        await enqueueUndelivered({ id: opId, contactPubkeyHex: hex, peerCircuitAddr: peerAddr, wirePayload: wire, timestamp: Date.now() });
         addLog(`📥 Change queued — send failed: ${e?.message ?? e}`);
       } else {
         // Stays recorded as unsynced; the next session re-sends it.
@@ -3037,11 +3075,13 @@ export function useKant() {
       return next;
     });
     void clearUnread(open);
+    void cancelNotification(open);
   }
 
   async function selectContact(contact: Contact) {
     selectedContactRef.current = contact;
     setSelectedContact(contact);
+    void cancelNotification(contact.publicKeyHex);
     setUnreadCounts(prev => {
       const next = new Map(prev);
       next.delete(contact.publicKeyHex);
@@ -3144,25 +3184,34 @@ export function useKant() {
   // the only dependable signal that we are live again. Re-check on the spot.
   const resumeCheckRef = useRef(false);
   useEffect(() => {
-    async function onResume() {
-      if (!shouldReconnectRef.current || !identityRef.current) return;
-      if (resumeCheckRef.current || startingRef.current) return;
+    /**
+     * Is the relay link alive? If not, start repairing it. Resolves true when
+     * there is nothing (more) to do, false while a repair is still pending — the
+     * keep-alive uses that to decide whether to hold the CPU awake a little longer.
+     */
+    async function verifyLink(source: 'resume' | 'keep-alive'): Promise<boolean> {
+      if (!shouldReconnectRef.current || !identityRef.current) return true;   // offline on purpose, or locked
+      if (startingRef.current) return false;                                  // a (re)connect is already running
+      if (resumeCheckRef.current) return false;                               // checked a moment ago
       resumeCheckRef.current = true;
       try {
         const node = nodeRef.current as any;
         const conns = node?.getConnections?.() ?? [];
         const addrs = node ? node.getMultiaddrs().map((a: any) => a.toString()) : [];
         const hasCircuit = conns.length > 0 && addrs.some((a: string) => a.includes('/p2p-circuit'));
-        if (hasCircuit) return;
+        if (hasCircuit) return true;
 
         // Reset the streak counters: they may hold stale counts from ticks that
         // did or did not fire while suspended, and the restart below supersedes
         // whatever they were tracking.
         noCircuitStreakRef.current = 0;
         circuitSeenRef.current = false;
-        addLog('▶️ Resumed — relay link is down, reconnecting now');
+        addLog(source === 'resume'
+          ? '▶️ Resumed — relay link is down, reconnecting now'
+          : '🫀 Keep-alive — relay link is down, reconnecting now');
         const { onGroupMsg, onCircuitReady } = nodeCallbacksRef.current;
-        restartForReservation('App resumed without a circuit', onGroupMsg, onCircuitReady);
+        restartForReservation(source === 'resume' ? 'App resumed without a circuit' : 'Keep-alive found no circuit', onGroupMsg, onCircuitReady);
+        return false;
       } finally {
         // Brief guard against the duplicate resume/visibility pair Android and
         // the WebView both emit for a single foregrounding.
@@ -3170,11 +3219,23 @@ export function useKant() {
       }
     }
 
+    async function onResume() { await verifyLink('resume'); }
+
     function onVisibility() {
-      if (document.visibilityState === 'visible') void onResume();
+      if (!isAppHidden()) void onResume();
     }
 
-    document.addEventListener('visibilitychange', onVisibility);
+    // The service's keep-alive alarm (Android, about every 45 s): wakes the CPU
+    // so a link that dropped while the screen was off is noticed and repaired,
+    // instead of waiting for someone to pick the phone up.
+    let stopKeepAlive = () => {};
+    void (async () => {
+      stopKeepAlive = await onBackgroundKeepAlive(() => {
+        void verifyLink('keep-alive').then(healthy => keepAliveDone(healthy));
+      });
+    })();
+
+    const stopVisibilityWatch = onAppVisibilityChange(onVisibility);
 
     // Capacitor's lifecycle event is more reliable than visibilitychange in a
     // native WebView. Imported dynamically so web builds without the native
@@ -3193,8 +3254,9 @@ export function useKant() {
     })();
 
     return () => {
-      document.removeEventListener('visibilitychange', onVisibility);
+      stopVisibilityWatch();
       removeNative?.();
+      stopKeepAlive();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -3208,6 +3270,10 @@ export function useKant() {
     if (nodeStatus === 'idle') return;
     const connected = (nodeStatus === 'connected' || nodeStatus === 'chatting') && !!circuitAddr;
     void updateBackgroundStatus(connected ? 'connected' : 'connecting');
+    // Connected means whatever the wake announced has arrived or is arriving
+    // (and gets its own notification naming the sender), so the generic
+    // "New message — tap to open" has nothing left to say.
+    if (connected) void clearWakeNotification();
   }, [nodeStatus, circuitAddr]);
 
   // The Stop action on the notification is a real disconnect, not just a way to
@@ -3234,7 +3300,7 @@ export function useKant() {
   // badge would stick forever. Clear it here instead.
   useEffect(() => {
     function onSeen() {
-      if (document.visibilityState !== 'visible') return;
+      if (isAppHidden()) return;
       if (!conversationVisibleRef.current) return;
       const open = selectedContactRef.current?.publicKeyHex;
       if (!open) return;
@@ -3245,10 +3311,10 @@ export function useKant() {
         return next;
       });
       void clearUnread(open);
+      void cancelNotification(open);
     }
 
-    document.addEventListener('visibilitychange', onSeen);
-    return () => document.removeEventListener('visibilitychange', onSeen);
+    return onAppVisibilityChange(onSeen);
   }, []);
 
   return {

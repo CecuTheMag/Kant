@@ -11,6 +11,7 @@
  * saw nothing whenever the app was merely backgrounded rather than asleep.
  */
 import { Capacitor, registerPlugin } from '@capacitor/core';
+import { isAppHidden } from './appVisibility';
 
 interface PermissionResult {
   granted: boolean;
@@ -20,6 +21,8 @@ interface PermissionResult {
 
 interface KantNotificationsPlugin {
   notify(options: { title: string; body: string; tag?: string }): Promise<void>;
+  cancel(options: { tag: string }): Promise<void>;
+  clearWake(): Promise<void>;
   checkPermission(): Promise<PermissionResult>;
   requestPermission(): Promise<PermissionResult>;
 }
@@ -67,9 +70,13 @@ export async function ensureNotificationPermission(): Promise<boolean> {
   }
 }
 
-/** True when the user cannot currently see the conversation. */
+/**
+ * True when the user cannot currently see the conversation. Goes through
+ * appVisibility, not the document: on Android the page always reports itself
+ * visible (that is what keeps its timers running in the background).
+ */
 export function appIsHidden(): boolean {
-  return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+  return isAppHidden();
 }
 
 /**
@@ -95,4 +102,39 @@ export async function showLocalNotification(
   } catch {
     // A notification is advisory. Losing one is not worth failing the message.
   }
+}
+
+/** Tag of the generic "something is waiting" notification on the web (sw.js). */
+export const WAKE_TAG = 'kant-wake';
+
+async function closeWebNotifications(tag: string): Promise<void> {
+  try {
+    const reg = await navigator.serviceWorker?.getRegistration();
+    const open = (await reg?.getNotifications({ tag })) ?? [];
+    for (const n of open) n.close();
+  } catch { /* no service worker, or notifications unsupported */ }
+}
+
+/**
+ * Take a conversation's notification down because the person has now seen it.
+ * A messenger that leaves a read message's notification in the shade makes the
+ * user clear it by hand — and makes "is this new?" a guess.
+ */
+export async function cancelNotification(tag: string): Promise<void> {
+  try {
+    if (Capacitor.isNativePlatform()) await Native.cancel({ tag });
+    else await closeWebNotifications(tag);
+  } catch { /* nothing to take down */ }
+}
+
+/**
+ * Take down the generic "New message — tap to open" placeholder. Call it once
+ * the app is connected: whatever was waiting has arrived or is arriving, and is
+ * announced with the sender's name, so the placeholder is only noise from here.
+ */
+export async function clearWakeNotification(): Promise<void> {
+  try {
+    if (Capacitor.isNativePlatform()) await Native.clearWake();
+    else await closeWebNotifications(WAKE_TAG);
+  } catch { /* nothing to take down */ }
 }

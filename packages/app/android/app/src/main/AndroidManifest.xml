@@ -105,6 +105,9 @@
          from Android 14 and must match the service's foregroundServiceType. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- Keep-alive: a short, time-limited CPU wake lock while the relay link is
+         being checked or repaired with the screen off (KantConnectionService). -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Scanning a friend's QR code to add them. Optional: devices without a
          camera can still paste an invite link. -->
     <uses-permission android:name="android.permission.CAMERA" />
