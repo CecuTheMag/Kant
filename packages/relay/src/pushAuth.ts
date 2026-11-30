@@ -26,6 +26,15 @@ export function pushUnsubscribeMessage(timestamp: number, nonce: string): string
   return `kant-push-unsubscribe|${timestamp}|${nonce}`;
 }
 
+/**
+ * A sender asking the relay to wake `target` because it holds a message the
+ * target has not received. The signature names the target, so a captured
+ * request can only ever wake that one device, and only inside the 60 s window.
+ */
+export function pushWakeMessage(timestamp: number, nonce: string, targetKeyHex: string): string {
+  return `kant-push-wake|${timestamp}|${nonce}|${targetKeyHex}`;
+}
+
 /** Hosts (or host suffixes, with a leading dot) of the Web Push services browsers use. */
 const WEBPUSH_HOSTS = [
   'fcm.googleapis.com',               // Chrome, Edge (Chromium), Brave, Opera, Samsung Internet

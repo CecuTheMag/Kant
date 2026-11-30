@@ -566,6 +566,43 @@ export async function signPushRequest(
   return { identityKeyHex: identity.publicKeyHex, timestamp, nonce, sig, ...push };
 }
 
+/**
+ * Ask the relay to wake `targetHex` because we hold a message it has not got.
+ *
+ * Called when a message to an offline contact is queued, not from lookups: the
+ * relay deliberately wakes nobody for a lookup (every online client looks all
+ * its contacts up every 20 s), so a sleeping phone is only told "something is
+ * waiting" when something really is. The relay decides whether to pass it on
+ * (one wake per offline episode, see packages/relay/src/wakeGate.ts), so asking
+ * again is harmless. Resolves to the relay's answer, or null if it could not be
+ * reached — a lost wake request must never break sending.
+ */
+export async function requestWake(
+  httpPort: number,
+  targetHex: string,
+  explicitUrl: string | undefined,
+  identity: { publicKeyHex: string; privateKey: Uint8Array },
+): Promise<{ woke: boolean; reason?: string } | null> {
+  try {
+    const sodium = await getSodium();
+    const timestamp = Date.now();
+    const nonce = sodium.to_hex(sodium.randombytes_buf(16));
+    const message = `kant-push-wake|${timestamp}|${nonce}|${targetHex}`;
+    const sig = sodium.to_hex(sodium.crypto_sign_detached(new TextEncoder().encode(message), identity.privateKey));
+    const res = await fetch(`${relayBaseUrl(httpPort, explicitUrl)}/push/wake`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identityKeyHex: identity.publicKeyHex, target: targetHex, timestamp, nonce, sig }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) return null;
+    const answer = await res.json() as { woke?: boolean; reason?: string };
+    return { woke: answer.woke === true, reason: answer.reason };
+  } catch {
+    return null;
+  }
+}
+
 export async function registerWithRelay(httpPort: number, publicKeyHex: string, circuitAddr: string, clientPeerId: string, privateKey: Uint8Array, explicitUrl?: string, identityOverride?: { publicKeyHex: string; privateKey: Uint8Array }): Promise<void> {
   const sodium = await getSodium();
   const timestamp = Date.now();

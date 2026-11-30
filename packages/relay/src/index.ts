@@ -41,7 +41,8 @@ import { publicAddrFromEnv } from './publicAddr.js';
 import { checkVapidKeys, importVapidPrivateKey } from './vapid.js';
 import { RELAY_DATA_LIMIT, RELAY_DURATION_LIMIT_MS, connectionLimits } from './limits.js';
 import { mayWriteRegistryKey } from './registry.js';
-import { PUSH_MAX_BODY, PUSH_MAX_TOKEN, isAllowedWebPushEndpoint, parseWebPushSubscription, pushSubscribeMessage, pushUnsubscribeMessage, readPushRequest, verifyPushSignature } from './pushAuth.js';
+import { PUSH_MAX_BODY, PUSH_MAX_TOKEN, isAllowedWebPushEndpoint, parseWebPushSubscription, pushSubscribeMessage, pushUnsubscribeMessage, pushWakeMessage, readPushRequest, verifyPushSignature } from './pushAuth.js';
+import { WakeGate, type WakeVerdict } from './wakeGate.js';
 import { peerIdFromString } from '@libp2p/peer-id';
 import { registry, circuitsClosed,
          peersConnected, peersDisconnected, peersActive, registryEntries, registryEvictions,
@@ -417,18 +418,19 @@ async function callPushProxy(path: string, method: 'POST' | 'DELETE', body?: str
   }
 }
 
-async function sendFcmWakeViaProxy(identityKeyHex: string): Promise<void> {
+/** Resolves true when the wake really went to FCM, false when nothing was sent. */
+async function sendFcmWakeViaProxy(identityKeyHex: string): Promise<boolean> {
   if (!PUSH_PROXY_URL) {
     pushWakes.inc({ transport: 'fcm', result: 'proxy_not_configured' });
     log.warn({ event: 'push.proxy_unconfigured', key: identityKeyHex.slice(0, 12) },
       'FCM wake requested but PUSH_PROXY_URL is unset — Android devices cannot be woken');
-    return;
+    return false;
   }
   const body = JSON.stringify({ identityKeyHex });
   const result = await callPushProxy('/wake', 'POST', body);
   if (!result.ok) {
     pushWakes.inc({ transport: 'fcm', result: 'failed' });
-    return;
+    return false;
   }
 
   // The proxy answers 200 whether or not it holds a token for this identity,
@@ -446,16 +448,18 @@ async function sendFcmWakeViaProxy(identityKeyHex: string): Promise<void> {
     log.warn({ event: 'push.no_token_at_proxy', key: identityKeyHex.slice(0, 12) },
       'push proxy holds no token for this identity — device cannot be woken');
   }
+  return dispatched;
 }
 
-async function sendWebPushNotification(sub: { endpoint: string; keys: { p256dh: string; auth: string } }): Promise<void> {
+/** Resolves true when the wake was handed to the browser's push service. */
+async function sendWebPushNotification(sub: { endpoint: string; keys: { p256dh: string; auth: string } }): Promise<boolean> {
   if (!VAPID_PUBLIC_KEY || !VAPID_PRIVATE_KEY) {
     pushWakes.inc({ transport: 'webpush', result: 'vapid_not_configured' });
-    return;
+    return false;
   }
   if (!isAllowedWebPushEndpoint(sub.endpoint)) {
     pushWakes.inc({ transport: 'webpush', result: 'failed' });
-    return;
+    return false;
   }
   const { createCipheriv, randomBytes } = await import('crypto');
   const subtle = (await import('crypto')).webcrypto.subtle;
@@ -495,47 +499,72 @@ async function sendWebPushNotification(sub: { endpoint: string; keys: { p256dh: 
     await new Promise<void>((resolve, reject) => {
       const req = request(sub.endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream', 'Content-Encoding': 'aes128gcm', 'Authorization': `vapid t=${jwt},k=${VAPID_PUBLIC_KEY}`, 'TTL': '86400', 'Content-Length': String(encBody.length) },
+        headers: { 'Content-Type': 'application/octet-stream', 'Content-Encoding': 'aes128gcm', 'Authorization': `vapid t=${jwt},k=${VAPID_PUBLIC_KEY}`,
+          // A wake that outlives the moment it was true is a phantom notification:
+          // an hour is plenty to reach a device that is merely asleep, a day made
+          // a phone that had been off all night announce stale "New message"s the
+          // instant it reconnected. Topic collapses any that did queue into one.
+          'TTL': '3600', 'Topic': 'kant-wake', 'Urgency': 'high', 'Content-Length': String(encBody.length) },
       }, (res) => { res.resume(); res.on('end', resolve); });
       req.on('error', reject); req.write(encBody); req.end();
     });
     pushWakes.inc({ transport: 'webpush', result: 'sent' });
+    return true;
   } catch (err) {
     pushWakes.inc({ transport: 'webpush', result: 'failed' });
     log.warn({ event: 'webpush.error', err: String(err) }, 'Web Push send failed');
+    return false;
   }
 }
 
-// A wake is a hint, not a message: one is enough to bring a device back. Senders
-// poll /lookup, and every contact of an offline peer polls independently, so an
-// uncooldowned trigger would emit a wake per lookup per sender — draining the
-// device battery and burning FCM quota. Collapse them into one wake per window.
-const WAKE_COOLDOWN_MS = 30_000;
-const lastWakeAt = new Map<string, number>();
+// A wake is a hint, not a message: one is enough to bring a device back, and it
+// is only honest when something really is waiting. It is therefore requested by
+// a sender holding an undelivered message (POST /push/wake), never inferred from
+// a /lookup — every online client looks all its contacts up every 20 s, which
+// used to buzz a sleeping phone "New message" about every 40 s with nothing to
+// read. The gate (wakeGate.ts) decides whether a request is honoured.
+//
+// RELAY_LEGACY_LOOKUP_WAKE=true restores the old lookup-triggered wake for a
+// fleet of clients that predate /push/wake. It is off by default because it is
+// the phantom-notification bug; with it on the gate still limits the damage to
+// one wake per offline episode.
+const LEGACY_LOOKUP_WAKE = process.env.RELAY_LEGACY_LOOKUP_WAKE === 'true';
+const wakeGate = new WakeGate();
 
-async function sendPushNotification(identityKeyHex: string): Promise<void> {
+/**
+ * Wake `identityKeyHex` if the gate allows it. `senderKeyHex` is who asked
+ * (null for the legacy lookup path). Returns the verdict so the HTTP handler
+ * can report it.
+ */
+async function sendPushNotification(identityKeyHex: string, senderKeyHex: string | null): Promise<WakeVerdict> {
   const now = Date.now();
-  const previous = lastWakeAt.get(identityKeyHex);
-  if (previous !== undefined && now - previous < WAKE_COOLDOWN_MS) {
-    pushWakes.inc({ transport: 'any', result: 'suppressed_cooldown' });
-    return;
+  const entry = peerRegistry.get(identityKeyHex);
+  const verdict = wakeGate.decide(identityKeyHex, senderKeyHex, now, !!entry && isPeerReachable(entry.peerId));
+  if (!verdict.allow) {
+    pushWakes.inc({ transport: 'any', result: `suppressed_${verdict.reason}` });
+    return verdict;
   }
-  lastWakeAt.set(identityKeyHex, now);
 
+  let delivered = false;
   const record = pushSubscriptions.get(identityKeyHex);
   if (!record) {
     // The proxy owns durable FCM registrations. Relay restarts must not make
     // offline Android devices unreachable just because this local map reset.
     if (PUSH_PROXY_URL) {
-      await sendFcmWakeViaProxy(identityKeyHex);
-      return;
+      delivered = await sendFcmWakeViaProxy(identityKeyHex);
+    } else {
+      pushWakes.inc({ transport: 'none', result: 'no_subscription' });
+      log.info({ event: 'push.no_subscription', key: identityKeyHex.slice(0, 12) }, 'offline peer has no registered push subscription');
     }
-    pushWakes.inc({ transport: 'none', result: 'no_subscription' });
-    log.info({ event: 'push.no_subscription', key: identityKeyHex.slice(0, 12) }, 'offline peer has no registered push subscription');
-    return;
+  } else if (record.type === 'fcm') {
+    delivered = await sendFcmWakeViaProxy(identityKeyHex);
+  } else {
+    delivered = await sendWebPushNotification(record.subscription);
   }
-  if (record.type === 'fcm') await sendFcmWakeViaProxy(identityKeyHex);
-  else await sendWebPushNotification(record.subscription);
+  // A wake that never left must not count: it would otherwise hold off the
+  // retry for the whole offline episode while the device heard nothing.
+  if (!delivered) wakeGate.rollback(identityKeyHex, senderKeyHex, now);
+  return verdict;
 }
 
 /**
@@ -673,11 +702,9 @@ setInterval(() => {
       log.info({ event: 'registry.evicted', keyHex: hex.slice(0, 12), reason: 'ttl_expired' }, 'evicted stale entry');
     }
   }
-  // Drop wake-cooldown records once their window has passed; the map is keyed
-  // by identity and would otherwise grow for the lifetime of the process.
-  for (const [hex, at] of lastWakeAt) {
-    if (now - at > WAKE_COOLDOWN_MS) lastWakeAt.delete(hex);
-  }
+  // Drop wake records that can no longer change a decision; they are keyed by
+  // identity and would otherwise grow for the lifetime of the process.
+  wakeGate.prune(now);
   publishRegistryMetrics();
 }, 60000); // every minute
 
@@ -972,6 +999,9 @@ const httpServer = createServer((req, res) => {
           }
         }
         if (changed) log.info({ event: 'registry.register', keyHex: data.publicKeyHex.slice(0, 12) }, 'registered');
+        // Registration needs a live connection, so this device is awake: it
+        // closes any wake episode that was open for it (wakeGate.ts).
+        wakeGate.noteSeen(data.identityKeyHex ?? data.publicKeyHex, Date.now());
         publishRegistryMetrics();
         registerRequests.inc({ result: 'ok' });
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1063,13 +1093,16 @@ const httpServer = createServer((req, res) => {
             if (!isPeerReachable(entry.peerId)) {
               lookupStaleEntries.inc();
               log.info({ event: 'lookup.stale_entry', keyHex: key.slice(0, 12) },
-                'registry hit for an unreachable peer — waking device');
-              void sendPushNotification(key);
+                'registry hit for an unreachable peer');
+              // A lookup is routine directory polling, not a message: waking the
+              // device here is what made sleeping phones buzz with nothing to
+              // read. Senders ask for a wake explicitly (POST /push/wake).
+              if (LEGACY_LOOKUP_WAKE) void sendPushNotification(key, null);
             }
           } else {
             missing++;
-            // Peer is offline — send a wake ping if they have a push subscription.
-            void sendPushNotification(key);
+            // Offline. Not a reason to wake anyone by itself — see above.
+            if (LEGACY_LOOKUP_WAKE) void sendPushNotification(key, null);
           }
         }
         // Keys this relay doesn't hold may belong to users of a federated
@@ -1193,7 +1226,7 @@ const httpServer = createServer((req, res) => {
           }
           usedNonces.set(request.nonce, Date.now() + NONCE_TTL_MS);
           pushSubscriptions.delete(identityKeyHex);
-          lastWakeAt.delete(identityKeyHex);
+          wakeGate.forget(identityKeyHex);
           publishPushMetrics();
           if (PUSH_PROXY_URL) void callPushProxy('/register', 'DELETE', JSON.stringify({ identityKeyHex }));
           reply(200, { ok: true });
@@ -1238,6 +1271,47 @@ const httpServer = createServer((req, res) => {
         publishPushMetrics();
         log.info({ event: 'push.subscribe', key: identityKeyHex.slice(0, 12), type }, 'push subscription registered');
         reply(200, { ok: true });
+      } catch {
+        res.writeHead(400); res.end();
+      }
+    });
+    return;
+  }
+
+  // A sender holding a message the recipient has not received asks for it to be
+  // woken. Signed by the sender and naming the recipient (pushAuth.ts), and only
+  // honoured through the wake gate (wakeGate.ts).
+  if (req.method === 'POST' && req.url === '/push/wake') {
+    const reply = (status: number, payload: Record<string, unknown>) => {
+      res.writeHead(status, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+      res.end(JSON.stringify(payload));
+    };
+    let body = '';
+    let bodySize = 0;
+    req.on('data', (chunk: Buffer) => {
+      bodySize += chunk.length;
+      if (bodySize > PUSH_MAX_BODY) { req.destroy(); return; }
+      body += chunk;
+    });
+    req.on('end', async () => {
+      try {
+        const data = JSON.parse(body);
+        const request = readPushRequest(data, Date.now(), sodium);
+        if ('error' in request) { reply(400, { error: request.error }); return; }
+        const sender = request.identityKeyHex;
+        const target = data.target;
+        if (typeof target !== 'string' || !/^[0-9a-f]{64}$/.test(target)) { reply(400, { error: 'target must be 64 lowercase hex characters' }); return; }
+        if (target === sender) { reply(400, { error: 'cannot wake yourself' }); return; }
+        if (usedNonces.has(request.nonce)) { reply(400, { error: 'nonce already used' }); return; }
+        if (!verifyPushSignature(sodium, sender, pushWakeMessage(request.timestamp, request.nonce, target), request.sig)) {
+          reply(403, { error: 'invalid signature' }); return;
+        }
+        usedNonces.set(request.nonce, Date.now() + NONCE_TTL_MS);
+        // Only a connected device may ask: registering needs a live connection,
+        // so a fresh identity key cannot be used to wake people from nowhere.
+        if (!peerRegistry.has(sender)) { reply(403, { error: 'sender is not connected to this relay' }); return; }
+        const verdict = await sendPushNotification(target, sender);
+        reply(200, verdict.allow ? { ok: true, woke: true } : { ok: true, woke: false, reason: verdict.reason });
       } catch {
         res.writeHead(400); res.end();
       }

@@ -185,8 +185,11 @@ async function sendFcmWake(identityKeyHex: string, token: string): Promise<void>
         data: { type: 'wake' },
         // A data-only message is throttled in Doze unless it is high priority.
         // TTL 0 would drop it when the device is briefly unreachable, so allow
-        // FCM to hold the wake for a short window instead.
-        android: { priority: 'HIGH', ttl: '600s' },
+        // FCM to hold the wake for a short window instead. The collapse key makes
+        // FCM keep only the latest wake it is holding: without it a phone that
+        // had been offline replayed every queued wake at once on reconnecting —
+        // a burst of "New message" with nothing new behind any of them.
+        android: { priority: 'HIGH', ttl: '600s', collapse_key: 'kant-wake' },
       },
     });
 

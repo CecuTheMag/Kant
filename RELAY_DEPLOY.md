@@ -20,6 +20,23 @@ Notifications, per platform:
 | Android | The app's foreground service keeps it connected while Kant runs | No. Waking a *closed* app needs Firebase push, which only an app built with your own Firebase project can use (then set `PUSH_PROXY_URL`/`PUSH_PROXY_SECRET`, see `packages/push-proxy`). The released Kant app is built without it. |
 | iOS | Local notifications while the app runs | No (remote push would need an Apple developer account). |
 
+### When is a sleeping device woken?
+
+Only when a sender actually holds a message for it. A client whose message to an
+offline contact is queued asks the relay (`POST /push/wake`, signed by the
+sender and naming the recipient), and the relay sends **one** wake per offline
+episode: further requests are ignored until the device has connected again, or
+15 minutes pass. A wake is never sent just because someone looked the contact
+up — every online client does that every 20 seconds, which used to make a
+sleeping phone show "New message" about every 40 seconds with nothing to read.
+`/metrics` shows the outcomes in `kant_relay_push_wakes_total`
+(`result="suppressed_episode"`, `"suppressed_reachable"`, `"suppressed_sender_limit"`).
+
+If you still have clients from before this change that never send wake
+requests, set `RELAY_LEGACY_LOOKUP_WAKE=true` to keep waking on lookups. The
+once-per-episode limit still applies, but that mode is the old behaviour and is
+best left off.
+
 ---
 
 ## 1. Deploy (recommended: the script)
