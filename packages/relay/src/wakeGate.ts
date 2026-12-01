@@ -29,6 +29,19 @@ export type WakeVerdict =
   | { allow: true }
   | { allow: false; reason: 'reachable' | 'cooldown' | 'episode' | 'sender_limit' };
 
+/**
+ * What actually happened to a wake request, as reported back to the sender.
+ * `woke: true` only when the push really left for the device: the gate saying
+ * yes is not enough, since the wake can still fail (no push subscription, push
+ * proxy down, push service refusing it).
+ */
+export type WakeOutcome = { woke: true } | { woke: false; reason: string };
+
+export function wakeOutcome(verdict: WakeVerdict, delivered: boolean): WakeOutcome {
+  if (!verdict.allow) return { woke: false, reason: verdict.reason };
+  return delivered ? { woke: true } : { woke: false, reason: 'not_delivered' };
+}
+
 export interface WakeGateOptions {
   /** Hard floor between two wakes for one device. */
   cooldownMs?: number;

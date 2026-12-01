@@ -42,7 +42,7 @@ import { checkVapidKeys, importVapidPrivateKey } from './vapid.js';
 import { RELAY_DATA_LIMIT, RELAY_DURATION_LIMIT_MS, connectionLimits } from './limits.js';
 import { mayWriteRegistryKey } from './registry.js';
 import { PUSH_MAX_BODY, PUSH_MAX_TOKEN, isAllowedWebPushEndpoint, parseWebPushSubscription, pushSubscribeMessage, pushUnsubscribeMessage, pushWakeMessage, readPushRequest, verifyPushSignature } from './pushAuth.js';
-import { WakeGate, type WakeVerdict } from './wakeGate.js';
+import { WakeGate, wakeOutcome, type WakeOutcome } from './wakeGate.js';
 import { peerIdFromString } from '@libp2p/peer-id';
 import { registry, circuitsClosed,
          peersConnected, peersDisconnected, peersActive, registryEntries, registryEvictions,
@@ -533,16 +533,16 @@ const wakeGate = new WakeGate();
 
 /**
  * Wake `identityKeyHex` if the gate allows it. `senderKeyHex` is who asked
- * (null for the legacy lookup path). Returns the verdict so the HTTP handler
- * can report it.
+ * (null for the legacy lookup path). Returns what really happened, so the HTTP
+ * handler can report it.
  */
-async function sendPushNotification(identityKeyHex: string, senderKeyHex: string | null): Promise<WakeVerdict> {
+async function sendPushNotification(identityKeyHex: string, senderKeyHex: string | null): Promise<WakeOutcome> {
   const now = Date.now();
   const entry = peerRegistry.get(identityKeyHex);
   const verdict = wakeGate.decide(identityKeyHex, senderKeyHex, now, !!entry && isPeerReachable(entry.peerId));
   if (!verdict.allow) {
     pushWakes.inc({ transport: 'any', result: `suppressed_${verdict.reason}` });
-    return verdict;
+    return wakeOutcome(verdict, false);
   }
 
   let delivered = false;
@@ -564,7 +564,7 @@ async function sendPushNotification(identityKeyHex: string, senderKeyHex: string
   // A wake that never left must not count: it would otherwise hold off the
   // retry for the whole offline episode while the device heard nothing.
   if (!delivered) wakeGate.rollback(identityKeyHex, senderKeyHex, now);
-  return verdict;
+  return wakeOutcome(verdict, delivered);
 }
 
 /**
@@ -1310,8 +1310,7 @@ const httpServer = createServer((req, res) => {
         // Only a connected device may ask: registering needs a live connection,
         // so a fresh identity key cannot be used to wake people from nowhere.
         if (!peerRegistry.has(sender)) { reply(403, { error: 'sender is not connected to this relay' }); return; }
-        const verdict = await sendPushNotification(target, sender);
-        reply(200, verdict.allow ? { ok: true, woke: true } : { ok: true, woke: false, reason: verdict.reason });
+        reply(200, { ok: true, ...(await sendPushNotification(target, sender)) });
       } catch {
         res.writeHead(400); res.end();
       }

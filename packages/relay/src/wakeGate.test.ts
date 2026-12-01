@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { WakeGate, WAKE_DEFAULTS } from './wakeGate.js';
+import { WakeGate, WAKE_DEFAULTS, wakeOutcome } from './wakeGate.js';
 
 const A = 'a'.repeat(64);   // the device that is asleep
 const S1 = '1'.repeat(64);  // senders
@@ -118,4 +118,13 @@ test('prune drops stale records without changing decisions', () => {
   gate.decide(A, S1, 0, false);
   gate.prune(WAKE_DEFAULTS.repeatMs + 1);
   assert.equal(gate.decide(A, S1, WAKE_DEFAULTS.repeatMs + 2, false).allow, true);
+});
+
+test('a wake is reported as sent only when it really left, not merely when the gate allowed it', () => {
+  assert.deepEqual(wakeOutcome({ allow: true }, true), { woke: true });
+  // allowed, but no push subscription / proxy down / push service refused it
+  assert.deepEqual(wakeOutcome({ allow: true }, false), { woke: false, reason: 'not_delivered' });
+  // refused by the gate: its reason is passed through, whatever the delivery flag says
+  assert.deepEqual(wakeOutcome({ allow: false, reason: 'episode' }, false), { woke: false, reason: 'episode' });
+  assert.deepEqual(wakeOutcome({ allow: false, reason: 'reachable' }, true), { woke: false, reason: 'reachable' });
 });
