@@ -1,0 +1,3 @@
+Notifications now reach Kant when it is closed: one "New message" notification, and tapping it opens the app.
+The Android download is now built with push support (earlier downloads were not).
+Needs a relay that runs the push proxy; force-stopping Kant still blocks it.
