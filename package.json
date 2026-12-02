@@ -34,7 +34,9 @@
       "qs": "6.17.1",
       "hono": "4.13.18",
       "@hono/node-server": "2.1.7",
-      "body-parser": "2.4.0"
+      "body-parser": "2.4.0",
+      "cross-spawn": "7.1.2",
+      "ws": "8.23.1"
     },
     "ignoredBuiltDependencies": [
       "electron",
