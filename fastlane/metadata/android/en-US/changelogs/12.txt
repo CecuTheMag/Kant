@@ -1,0 +1,4 @@
+Notifications are reliable: no more repeated "New message" with nothing to read, one notification per chat, and messages arrive with the screen off.
+Messages stay in order at the start of a chat.
+A new look: one idea per setup screen, settings in pages, Back closes sheets.
+Update the relay too; contacts on 0.7.0 need to update for closed-app notifications.

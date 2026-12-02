@@ -16,18 +16,22 @@ import com.google.firebase.messaging.RemoteMessage;
  */
 public class KantMessagingService extends FirebaseMessagingService {
 
-    private static final int NOTIF_ID = 1001;
-
     @Override
     public void onMessageReceived(RemoteMessage remoteMessage) {
         super.onMessageReceived(remoteMessage);
         PushNotificationsPlugin.sendRemoteMessage(remoteMessage);
         if (!"wake".equals(remoteMessage.getData().get("type"))) return;
 
+        // The app is open, or its foreground service holds a live relay link:
+        // the message will arrive over that link and be announced with the
+        // sender's name. A generic "New message" now would be noise, and the
+        // second notification for one message that this used to produce.
+        if (KantNotifications.isAppInForeground() || KantConnectionService.isConnected()) return;
+
         // Deliberately vague: the wake ping carries no sender and no content, so
-        // this is all we can honestly say. Once the app reconnects and decrypts,
-        // KantNotificationsPlugin replaces this with the real sender.
-        KantNotifications.show(this, NOTIF_ID, "Kant", "New message — tap to open");
+        // this is all we can honestly say. It alerts once; the app takes it down
+        // again as soon as it is connected (KantNotificationsPlugin.clearWake).
+        KantNotifications.showWake(this);
     }
 
     @Override

@@ -3,6 +3,7 @@
  * network and diagnostics live under Advanced where nobody trips over them.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { isAppHidden, onAppVisibilityChange } from '../lib/appVisibility';
 import { Capacitor } from '@capacitor/core';
 import { getRelayInfo } from '@kant/core';
 import { useStore } from './core/store';
@@ -346,9 +347,8 @@ function useDeliveryHealth(): Delivery {
   useEffect(() => {
     if (!platform) return;
     refresh();
-    const onVisible = () => { if (document.visibilityState === 'visible') refresh(); };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => document.removeEventListener('visibilitychange', onVisible);
+    const onVisible = () => { if (!isAppHidden()) refresh(); };
+    return onAppVisibilityChange(onVisible);
   }, [platform, refresh]);
 
   return {

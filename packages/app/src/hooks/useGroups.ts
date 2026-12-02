@@ -32,6 +32,7 @@ import { tombstone, withReaction } from './useKant';
 import { processImage, isProcessableImage } from '../lib/imageProcessor';
 import { readFileBytes } from '../lib/fileExport';
 import { showLocalNotification, appIsHidden } from '../lib/localNotify';
+import { isAppHidden, onAppVisibilityChange } from '../lib/appVisibility';
 
 export interface PlainGroupMessage {
   id: string;
@@ -1296,7 +1297,7 @@ export function useGroups(
   // going through selectGroup, so without this the badge would never clear.
   useEffect(() => {
     function onSeen() {
-      if (document.visibilityState !== 'visible') return;
+      if (isAppHidden()) return;
       const open = selectedGroupRef.current?.id;
       if (!open) return;
       setUnreadCounts(prev => {
@@ -1306,8 +1307,7 @@ export function useGroups(
         return next;
       });
     }
-    document.addEventListener('visibilitychange', onSeen);
-    return () => document.removeEventListener('visibilitychange', onSeen);
+    return onAppVisibilityChange(onSeen);
   }, []);
 
   return {

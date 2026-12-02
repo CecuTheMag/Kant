@@ -13,14 +13,15 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 
 interface KantConnectionPlugin {
-  start(options: { status: string }): Promise<{ started: boolean; reason?: string }>;
-  updateStatus(options: { status: string }): Promise<void>;
+  start(options: { status: string; connected: boolean }): Promise<{ started: boolean; reason?: string }>;
+  updateStatus(options: { status: string; connected: boolean }): Promise<void>;
   stop(): Promise<void>;
   isRunning(): Promise<{ running: boolean }>;
   isBatteryOptimized(): Promise<{ optimized: boolean }>;
   openBatterySettings(): Promise<void>;
+  keepAliveDone(options: { healthy: boolean }): Promise<void>;
   addListener(
-    event: 'stopRequested',
+    event: 'stopRequested' | 'keepAlive',
     handler: () => void,
   ): Promise<PluginListenerHandle>;
 }
@@ -52,7 +53,7 @@ const STATUS_TEXT: Record<BackgroundStatus, string> = {
 export async function startBackgroundService(status: BackgroundStatus): Promise<boolean> {
   if (!supported()) return false;
   try {
-    const { started } = await Native.start({ status: STATUS_TEXT[status] });
+    const { started } = await Native.start({ status: STATUS_TEXT[status], connected: status === 'connected' });
     return started;
   } catch {
     return false;
@@ -62,7 +63,9 @@ export async function startBackgroundService(status: BackgroundStatus): Promise<
 /** Repaint the notification. Safe to call when the service is not running. */
 export async function updateBackgroundStatus(status: BackgroundStatus): Promise<void> {
   if (!supported()) return;
-  try { await Native.updateStatus({ status: STATUS_TEXT[status] }); } catch { /* cosmetic */ }
+  // `connected` is more than the label: native code uses it to decide whether an
+  // FCM wake needs a notification at all (it does not while the link is up).
+  try { await Native.updateStatus({ status: STATUS_TEXT[status], connected: status === 'connected' }); } catch { /* cosmetic */ }
 }
 
 /** Leave the foreground state and clear the notification. */
@@ -83,6 +86,32 @@ export async function onBackgroundStopRequested(handler: () => void): Promise<()
   } catch {
     return () => {};
   }
+}
+
+/**
+ * Register the handler for the service's keep-alive tick (about every 45 s).
+ *
+ * A foreground service keeps the process alive but not the CPU: with the screen
+ * off the phone sleeps between network events, so a dropped relay link used to go
+ * unrepaired until the screen came on. The tick wakes the CPU for a moment and
+ * the handler verifies the link, reconnecting if it is down. It must answer with
+ * {@link keepAliveDone} so the wake lock is released as soon as the link is fine.
+ * Returns an unsubscribe function; a no-op off Android.
+ */
+export async function onBackgroundKeepAlive(handler: () => void): Promise<() => void> {
+  if (!supported()) return () => {};
+  try {
+    const listener = await Native.addListener('keepAlive', handler);
+    return () => { void listener.remove(); };
+  } catch {
+    return () => {};
+  }
+}
+
+/** Answer a keep-alive tick: `healthy` lets the CPU sleep again straight away. */
+export async function keepAliveDone(healthy: boolean): Promise<void> {
+  if (!supported()) return;
+  try { await Native.keepAliveDone({ healthy }); } catch { /* the lock times out by itself */ }
 }
 
 /** Whether the foreground service currently holds the process. */

@@ -1,5 +1,6 @@
 package com.kant.messenger;
 
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -10,6 +11,8 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
+import android.os.SystemClock;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.ServiceCompat;
 
@@ -55,7 +58,20 @@ public class KantConnectionService extends Service {
      */
     static final String ACTION_USER_STOP = "com.kant.messenger.action.CONNECTION_USER_STOP";
 
+    /**
+     * The user swiped the ongoing notification away. Android 14+ allows that for
+     * foreground services. The service keeps running; this only records that the
+     * person chose to hide it, so cosmetic status updates stop re-posting it.
+     */
+    static final String ACTION_DISMISSED = "com.kant.messenger.action.CONNECTION_DISMISSED";
+
+    /**
+     * The keep-alive alarm fired. See {@link #scheduleKeepAlive}.
+     */
+    static final String ACTION_TICK = "com.kant.messenger.action.CONNECTION_TICK";
+
     static final String EXTRA_STATUS = "status";
+    static final String EXTRA_CONNECTED = "connected";
 
     private static final String CHANNEL_ID   = "kant_connection";
     private static final String CHANNEL_NAME = "Background connection";
@@ -65,12 +81,53 @@ public class KantConnectionService extends Service {
     private static volatile boolean running = false;
 
     /**
+     * Whether the web layer reports a live relay link right now. Together with
+     * {@link #running} it answers "will a message reach this app without help?",
+     * which is what decides whether an FCM wake needs a notification at all.
+     */
+    private static volatile boolean connected = false;
+
+    /**
+     * The person swiped the notification away. While true, label changes
+     * ("Connecting…" ↔ "Connected") must not bring it back: re-posting it on
+     * every reconnect is exactly the "I removed it and it came back" nagging.
+     * Reset whenever the service is (re)started on purpose.
+     */
+    private static volatile boolean dismissedByUser = false;
+
+    /**
+     * How often the service wakes the app to check that its relay link is alive.
+     *
+     * Holding the process in the foreground does not keep the CPU awake: with the
+     * screen off the phone sleeps between network events. A dropped relay link
+     * wakes it just long enough to log "lost", and then the reconnect timers (3 s,
+     * 2 s, the heartbeat) never get to run — the app stayed offline, silently,
+     * until the screen was turned on. An alarm every 45 s guarantees a moment to
+     * notice and repair it, so a lost link is back within about a minute, not
+     * "whenever the user next looks at the phone".
+     */
+    private static final long KEEP_ALIVE_INTERVAL_MS = 45_000L;
+
+    /** Long enough for a full reconnect (stop, 2 s pause, dial, reservation). */
+    private static final long KEEP_ALIVE_LOCK_MS = 40_000L;
+
+    private static PowerManager.WakeLock keepAliveLock = null;
+
+    /** Invoked on every tick; the web layer re-checks its relay link. */
+    private static volatile Runnable tickListener = null;
+
+    static void setTickListener(Runnable listener) { tickListener = listener; }
+
+    /**
      * Invoked when the user taps Stop. The web layer registers this so it can
      * shut the libp2p node down cleanly instead of having the socket yanked.
      */
     private static volatile Runnable stopListener = null;
 
     static boolean isRunning() { return running; }
+
+    /** The process is held alive AND its relay connection is up. */
+    static boolean isConnected() { return running && connected; }
 
     static void setStopListener(Runnable listener) { stopListener = listener; }
 
@@ -82,6 +139,25 @@ public class KantConnectionService extends Service {
         final String action = intent != null && intent.getAction() != null
                 ? intent.getAction()
                 : ACTION_START;
+
+        if (ACTION_DISMISSED.equals(action)) {
+            dismissedByUser = true;
+            return START_NOT_STICKY;
+        }
+
+        if (ACTION_TICK.equals(action)) {
+            android.util.Log.i("KantKeepAlive", "tick running=" + running + " listener=" + (tickListener != null));
+            if (!running) { cancelKeepAlive(this); return START_NOT_STICKY; }
+            acquireKeepAliveLock(this);
+            final Runnable listener = tickListener;
+            if (listener != null) {
+                try { listener.run(); } catch (Throwable t) {
+                    android.util.Log.w("KantKeepAlive", "listener failed: " + t);
+                }
+            }
+            scheduleKeepAlive(this);
+            return START_NOT_STICKY;
+        }
 
         if (ACTION_STOP.equals(action) || ACTION_USER_STOP.equals(action)) {
             // Only a tap on the notification asks the web layer to disconnect.
@@ -96,14 +172,23 @@ public class KantConnectionService extends Service {
                 }
             }
             running = false;
+            connected = false;
+            dismissedByUser = false;
+            cancelKeepAlive(this);
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
             stopSelf();
             return START_NOT_STICKY;
         }
 
         final String status = intent != null ? intent.getStringExtra(EXTRA_STATUS) : null;
+        if (intent != null && intent.hasExtra(EXTRA_CONNECTED)) {
+            connected = intent.getBooleanExtra(EXTRA_CONNECTED, false);
+        }
 
         if (ACTION_UPDATE.equals(action) && running) {
+            // The person hid the notification: the label is cosmetic, so leave it
+            // hidden (the connected flag above is still kept current).
+            if (dismissedByUser) return START_NOT_STICKY;
             // Already in the foreground — just repaint the text. Calling
             // startForeground again would work but re-triggers the FGS timing
             // checks on Android 14 for no benefit.
@@ -112,6 +197,7 @@ public class KantConnectionService extends Service {
             return START_NOT_STICKY;
         }
 
+        dismissedByUser = false; // a deliberate (re)start shows it again
         createChannel();
         int type = 0;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -119,12 +205,15 @@ public class KantConnectionService extends Service {
         }
         ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(status), type);
         running = true;
+        scheduleKeepAlive(this);
         return START_NOT_STICKY;
     }
 
     @Override
     public void onDestroy() {
         running = false;
+        connected = false;
+        cancelKeepAlive(this);
         super.onDestroy();
     }
 
@@ -136,6 +225,8 @@ public class KantConnectionService extends Service {
     @Override
     public void onTaskRemoved(Intent rootIntent) {
         running = false;
+        connected = false;
+        cancelKeepAlive(this);
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
         stopSelf();
         super.onTaskRemoved(rootIntent);
@@ -163,12 +254,15 @@ public class KantConnectionService extends Service {
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
         PendingIntent stopPending = PendingIntent.getService(this, 1, stopIntent, flags);
+        Intent dismissIntent = new Intent(this, KantConnectionService.class).setAction(ACTION_DISMISSED);
+        PendingIntent dismissPending = PendingIntent.getService(this, 2, dismissIntent, flags);
 
         return new NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setContentTitle("Kant")
                 .setContentText(text)
                 .setContentIntent(KantNotifications.contentIntent(this))
+                .setDeleteIntent(dismissPending)
                 .setOngoing(true)
                 .setSilent(true)
                 .setShowWhen(false)
@@ -181,11 +275,77 @@ public class KantConnectionService extends Service {
                 .build();
     }
 
+
+    private static PendingIntent tickIntent(Context context) {
+        Intent intent = new Intent(context, KantConnectionService.class).setAction(ACTION_TICK);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
+        return PendingIntent.getService(context, 3, intent, flags);
+    }
+
+    /**
+     * Arm the next keep-alive. setAndAllowWhileIdle fires even in light Doze and
+     * needs no special permission; unlike an exact alarm it may drift, which is
+     * fine — the point is a regular chance to notice a dead link, not precision.
+     */
+    static void scheduleKeepAlive(Context context) {
+        AlarmManager am = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+        if (am == null) return;
+        long at = SystemClock.elapsedRealtime() + KEEP_ALIVE_INTERVAL_MS;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, tickIntent(context));
+            } else {
+                am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, tickIntent(context));
+            }
+            android.util.Log.i("KantKeepAlive", "armed for +" + (KEEP_ALIVE_INTERVAL_MS / 1000) + "s");
+        } catch (RuntimeException e) {
+            // A reliability aid, never a reason to fail — but never silent either.
+            android.util.Log.w("KantKeepAlive", "could not arm: " + e);
+        }
+    }
+
+    static void cancelKeepAlive(Context context) {
+        AlarmManager am = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
+        if (am != null) am.cancel(tickIntent(context));
+        releaseKeepAliveLock();
+    }
+
+    /** Keep the CPU up for one reconnect attempt; always time-limited. */
+    private static synchronized void acquireKeepAliveLock(Context context) {
+        try {
+            if (keepAliveLock == null) {
+                PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+                if (pm == null) return;
+                keepAliveLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Kant:keepalive");
+                keepAliveLock.setReferenceCounted(false);
+            }
+            keepAliveLock.acquire(KEEP_ALIVE_LOCK_MS);
+            android.util.Log.i("KantKeepAlive", "wake lock held for up to " + (KEEP_ALIVE_LOCK_MS / 1000) + "s");
+        } catch (RuntimeException e) {
+            android.util.Log.w("KantKeepAlive", "no wake lock: " + e);
+        }
+    }
+
+    /**
+     * The web layer reports its link is healthy: nothing left to protect, so let
+     * the CPU sleep again instead of holding it for the rest of the window.
+     */
+    static synchronized void releaseKeepAliveLock() {
+        try {
+            if (keepAliveLock != null && keepAliveLock.isHeld()) {
+                keepAliveLock.release();
+                android.util.Log.i("KantKeepAlive", "wake lock released (link healthy)");
+            }
+        } catch (RuntimeException ignored) { /* already released */ }
+    }
+
     /** Start or update the service from anywhere that has a Context. */
-    static void send(Context context, String action, String status) {
+    static void send(Context context, String action, String status, boolean connected) {
         Intent intent = new Intent(context, KantConnectionService.class)
                 .setAction(action)
-                .putExtra(EXTRA_STATUS, status);
+                .putExtra(EXTRA_STATUS, status)
+                .putExtra(EXTRA_CONNECTED, connected);
         final boolean stopping = ACTION_STOP.equals(action) || ACTION_USER_STOP.equals(action);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !stopping) {
             context.startForegroundService(intent);

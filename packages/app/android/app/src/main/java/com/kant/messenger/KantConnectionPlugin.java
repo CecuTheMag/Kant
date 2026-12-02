@@ -30,12 +30,21 @@ public class KantConnectionPlugin extends Plugin {
         // back into the bridge so the node is closed properly rather than left
         // to die with the process.
         KantConnectionService.setStopListener(() -> notifyListeners("stopRequested", new JSObject()));
+        // The keep-alive alarm: ask the web layer to verify its relay link now.
+        KantConnectionService.setTickListener(() -> {
+            // Re-assert on every tick that the page may keep running (MainActivity).
+            if (getActivity() instanceof MainActivity) {
+                getActivity().runOnUiThread(() -> ((MainActivity) getActivity()).keepWebViewRunning());
+            }
+            notifyListeners("keepAlive", new JSObject());
+        });
     }
 
     @Override
     protected void handleOnDestroy() {
         // The bridge is going away; a stale listener would hold a dead WebView.
         KantConnectionService.setStopListener(null);
+        KantConnectionService.setTickListener(null);
         super.handleOnDestroy();
     }
 
@@ -50,9 +59,10 @@ public class KantConnectionPlugin extends Plugin {
     @PluginMethod
     public void start(PluginCall call) {
         String status = call.getString("status", "Running in the background");
+        boolean connected = Boolean.TRUE.equals(call.getBoolean("connected", false));
         JSObject result = new JSObject();
         try {
-            KantConnectionService.send(getContext(), KantConnectionService.ACTION_START, status);
+            KantConnectionService.send(getContext(), KantConnectionService.ACTION_START, status, connected);
             result.put("started", true);
         } catch (Exception e) {
             result.put("started", false);
@@ -69,9 +79,10 @@ public class KantConnectionPlugin extends Plugin {
             call.reject("status is required");
             return;
         }
+        boolean connected = Boolean.TRUE.equals(call.getBoolean("connected", false));
         if (KantConnectionService.isRunning()) {
             try {
-                KantConnectionService.send(getContext(), KantConnectionService.ACTION_UPDATE, status);
+                KantConnectionService.send(getContext(), KantConnectionService.ACTION_UPDATE, status, connected);
             } catch (Exception ignored) {
                 // A dropped label is cosmetic; never let it surface as an error.
             }
@@ -83,9 +94,22 @@ public class KantConnectionPlugin extends Plugin {
     @PluginMethod
     public void stop(PluginCall call) {
         try {
-            KantConnectionService.send(getContext(), KantConnectionService.ACTION_STOP, null);
+            KantConnectionService.send(getContext(), KantConnectionService.ACTION_STOP, null, false);
         } catch (Exception ignored) {
             // Already gone.
+        }
+        call.resolve();
+    }
+
+    /**
+     * The web layer's answer to a keep-alive tick. When the relay link is
+     * healthy the CPU wake lock is released at once; when it is being repaired
+     * the lock is left to expire on its own, giving the reconnect time to finish.
+     */
+    @PluginMethod
+    public void keepAliveDone(PluginCall call) {
+        if (Boolean.TRUE.equals(call.getBoolean("healthy", false))) {
+            KantConnectionService.releaseKeepAliveLock();
         }
         call.resolve();
     }
