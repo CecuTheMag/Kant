@@ -1,0 +1,2 @@
+New installs now start on the kantrelay network (kantrelay.duckdns.org:9443) instead of the old default.
+Nothing else changes. You can switch networks any time in Settings.
