@@ -19,7 +19,7 @@ concurrency:
 
 env:
   # Baked into the builds as the default network; tests don't depend on it.
-  VITE_RELAY_URL: https://majesticrelay.duckdns.org
+  VITE_RELAY_URL: ${{ vars.KANT_DEFAULT_RELAY }}
 
 jobs:
   macos:

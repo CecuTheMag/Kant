@@ -5,14 +5,14 @@
  */
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
-import { getRelayInfo, isBackupFile } from '@kant/core';
+import { isBackupFile, probeRelay } from '@kant/core';
 import { QRCodeSVG } from 'qrcode.react';
 import {
   Alert, ArrowUp, Bubble, Check, ChevronLeft, Copy, Doc, Eye, EyeOff, Fingerprint, Globe, Link as LinkIcon, LockFill, Person,
   Refresh, Scan, Spinner,
 } from './icons';
 import { copyText } from './lib';
-import { normalizeRelayUrl, parseInvite, savePendingInvite } from './lib';
+import { normalizeRelayUrl, parseInvite, relayProblemText, savePendingInvite } from './lib';
 import { Avatar, Cell, Section, Sheet, SheetHead } from './parts';
 import { QrScanner } from './Scanner';
 import { success, warning } from '../lib/haptics';
@@ -110,18 +110,17 @@ export function NetworkStep({ onConfigured }: { onConfigured: (url: string) => v
     try { new URL(url); } catch { setError('That doesn’t look like a web address.'); return; }
 
     setPhase('busy');
-    try {
-      const info = await getRelayInfo(undefined, url);
-      if (!info?.peerId || !info.multiaddr) throw new Error('bad relay');
-      if (inv) savePendingInvite(inv);
-      // Let "connected" register before the screen changes.
-      setPhase('done');
-      success();
-      window.setTimeout(() => onConfigured(url), 450);
-    } catch {
-      setError('Couldn’t reach that network. Check the address and your internet connection.');
+    const probe = await probeRelay(url);
+    if (!probe.ok) {
+      setError(relayProblemText(probe, url));
       setPhase('idle');
+      return;
     }
+    if (inv) savePendingInvite(inv);
+    // Let "connected" register before the screen changes.
+    setPhase('done');
+    success();
+    window.setTimeout(() => onConfigured(url), 450);
   }
 
   const submit = (e: FormEvent) => { e.preventDefault(); if (phase === 'idle' && value.trim()) void connect(value); };
