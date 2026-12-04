@@ -512,7 +512,9 @@ export type RelayProbe =
 export async function probeRelay(baseUrl: string, opts: { timeoutMs?: number; attempts?: number } = {}): Promise<RelayProbe> {
   const timeoutMs = opts.timeoutMs ?? 8000;
   const attempts = Math.max(1, opts.attempts ?? 2);
-  const url = `${baseUrl.replace(/\/+$/, '')}/relay-info`;
+  let end = baseUrl.length;
+  while (end > 0 && baseUrl.charCodeAt(end - 1) === 47 /* '/' */) end--;
+  const url = `${baseUrl.slice(0, end)}/relay-info`;
   let last: RelayProbe = { ok: false, reason: 'no-answer' };
   for (let attempt = 1; attempt <= attempts; attempt++) {
     const ctl = new AbortController();
