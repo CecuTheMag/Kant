@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isAppHidden, onAppVisibilityChange } from '../lib/appVisibility';
 import { Capacitor } from '@capacitor/core';
-import { getRelayInfo } from '@kant/core';
+import { probeRelay } from '@kant/core';
 import { useStore } from './core/store';
 import type { NodeStatus } from './core/types';
 import { ensureNotificationPermission, getNotificationPermission } from '../lib/localNotify';
@@ -14,7 +14,7 @@ import {
   Alert, Bell, Block, Check, ChevronLeft, ChevronRight, Copy, EyeOff, Globe, Moon, Onion, QR, Refresh, Shield, Spinner, Trash, Wave,
   Doc, Link as LinkIcon, Bubble, Fingerprint, Lock, ShieldAlert,
 } from './icons';
-import { copyText, isTouch, normalizeRelayUrl, shortId } from './lib';
+import { copyText, isTouch, normalizeRelayUrl, relayProblemText, shortId } from './lib';
 import { Avatar, Cell, Confirm, Section, Segmented, Sheet, SheetHead, SheetHero, Switch, useBackHandler, useToast } from './parts';
 import { BlockedSheet } from './sheets';
 import { setChatPrefs, useChatPrefs } from './chat/prefs';
@@ -237,13 +237,11 @@ function RelaySheet({ onClose }: { onClose: () => void }) {
     setBusy(true);
     setError('');
     try {
-      const info = await getRelayInfo(undefined, url);
-      if (!info?.peerId) throw new Error('bad relay');
+      const probe = await probeRelay(url);
+      if (!probe.ok) { setError(relayProblemText(probe, url)); return; }
       store.setSettings({ relay: url });
       toast('Reconnecting…', <Refresh size={18} />);
       onClose();
-    } catch {
-      setError('Couldn’t reach that relay.');
     } finally { setBusy(false); }
   };
 

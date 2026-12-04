@@ -496,6 +496,56 @@ export async function getRelayInfo(httpPort?: number, explicitUrl?: string): Pro
   return null;
 }
 
+export type RelayProbe =
+  | { ok: true; info: { peerId: string; multiaddr: string } }
+  | { ok: false; reason: 'no-answer' | 'timeout' | 'http' | 'not-a-relay'; status?: number };
+
+/**
+ * Ask a relay for its identity and say why it failed when it can't be used.
+ *
+ * Any relay address works: there is no list of approved hosts. Browsers
+ * report DNS, TLS and connection failures all the same way ("Failed to
+ * fetch"), so those arrive here as 'no-answer'. A request that hangs is cut
+ * off, and one network blip gets a second try, so a momentary drop doesn't
+ * look like a bad address.
+ */
+export async function probeRelay(baseUrl: string, opts: { timeoutMs?: number; attempts?: number } = {}): Promise<RelayProbe> {
+  const timeoutMs = opts.timeoutMs ?? 8000;
+  const attempts = Math.max(1, opts.attempts ?? 2);
+  let end = baseUrl.length;
+  while (end > 0 && baseUrl.charCodeAt(end - 1) === 47 /* '/' */) end--;
+  const url = `${baseUrl.slice(0, end)}/relay-info`;
+  let last: RelayProbe = { ok: false, reason: 'no-answer' };
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { signal: ctl.signal });
+      if (!res.ok) {
+        // The host answered, so it is not a network blip; only a gateway
+        // error (relay restarting behind a proxy) is worth another go.
+        last = { ok: false, reason: 'http', status: res.status };
+        if (res.status >= 502 && res.status <= 504 && attempt < attempts) {
+          await new Promise(r => setTimeout(r, 800));
+          continue;
+        }
+        return last;
+      }
+      const data = await res.json().catch(() => null);
+      if (!data || typeof data.peerId !== 'string' || !data.peerId || typeof data.multiaddr !== 'string' || !data.multiaddr) {
+        return { ok: false, reason: 'not-a-relay' };
+      }
+      return { ok: true, info: { peerId: data.peerId, multiaddr: data.multiaddr } };
+    } catch (e: any) {
+      last = { ok: false, reason: e?.name === 'AbortError' ? 'timeout' : 'no-answer' };
+      if (attempt < attempts) await new Promise(r => setTimeout(r, 800));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return last;
+}
+
 export async function connectToRelay(node: Libp2p, relayAddr: string): Promise<void> {
   dlog('Connecting to relay:', relayAddr);
   await ensureRelayConnection(node, relayAddr);

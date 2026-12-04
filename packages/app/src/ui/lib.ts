@@ -113,6 +113,28 @@ export function normalizeRelayUrl(input: string): string {
   return `${local ? 'http' : 'https'}://${v}`;
 }
 
+/** What to tell someone whose relay address didn't work. Any relay is allowed;
+ *  this only says what went wrong, so they can fix the address or try again. */
+export function relayProblemText(probe: { ok: boolean; reason?: string; status?: number }, url: string): string {
+  let host = url;
+  let hasPort = false;
+  try { const u = new URL(url); host = u.host; hasPort = u.port !== ''; } catch { /* keep raw text */ }
+  switch (probe.reason) {
+    case 'http':
+      return probe.status && probe.status >= 500
+        ? `${host} answered, but the relay behind it isn’t running right now (error ${probe.status}). Try again in a moment.`
+        : `${host} answered, but it isn’t a Kant relay (error ${probe.status}). Check the address.`;
+    case 'not-a-relay':
+      return `${host} answered, but it isn’t a Kant relay. Check the address.`;
+    case 'timeout':
+      return `${host} took too long to answer. Check your connection and try again.`;
+    default:
+      return hasPort
+        ? `Couldn’t reach ${host}. Check the address and your internet connection.`
+        : `Couldn’t reach ${host}. If the relay uses its own port, add it, like ${host}:9443. Otherwise check the address and your internet connection.`;
+  }
+}
+
 /* ── Clipboard & share ────────────────────────────────────────────── */
 
 export async function copyText(text: string): Promise<void> {

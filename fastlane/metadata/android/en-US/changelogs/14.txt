@@ -1,0 +1,2 @@
+Connecting to a relay now tells you what went wrong: a missing port, a relay that is down, or an address that isn't a Kant relay.
+Any relay address works; a dropped connection no longer shows a false "can't reach" error.
