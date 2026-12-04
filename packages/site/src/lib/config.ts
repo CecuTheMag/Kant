@@ -11,28 +11,28 @@ export const SITE = {
   githubUrl: "https://github.com/CecuTheMag/Kant",
 };
 
-const releaseBase = `${SITE.githubUrl}/releases/download/0.7.3-beta`;
+const releaseBase = `${SITE.githubUrl}/releases/download/0.7.4-beta`;
 
 export type Download = { file: string; url: string; size: string; sha256: string };
 type WindowsDownloads = Record<"x64" | "arm64", { installer: Download; portable: Download }>;
 type MacDownloads = Record<"arm64" | "x64", Download>;
 
 export const RELEASE = {
-  version: "0.7.3",
+  version: "0.7.4",
   channel: "Beta",
   date: "2026-12-04",
   notesUrl: `${SITE.githubUrl}/releases/latest`,
   android: {
-    file: "Kant-0.7.3.apk",
-    url: `${releaseBase}/Kant-0.7.3.apk`,
+    file: "Kant-0.7.4.apk",
+    url: `${releaseBase}/Kant-0.7.4.apk`,
     size: "6.0 MB",
-    sha256: "bda96dd82ba2b97567402364a4eb8fedeeb3358c5a4f248cc7b62dd7ec336c75",
+    sha256: "bc2fb7c1be94b48be499308d59386f5232148acd7b487b254468f615a6a264ac",
   },
   linux: {
-    file: "Kant-0.7.3.AppImage",
-    url: `${releaseBase}/Kant-0.7.3.AppImage`,
+    file: "Kant-0.7.4.AppImage",
+    url: `${releaseBase}/Kant-0.7.4.AppImage`,
     size: "137 MB",
-    sha256: "a89b87589e3c29ac76808d454942c4c633a9c5b72bfee0c1f5618fd8000c0f47",
+    sha256: "b1fc42043dbd586cd3e2219f26120e07cebab8a6854c14b2a206151b69b31c4a",
   },
   // Windows builds come from the release workflow (0.5.0 on): an installer and
   // a portable exe for each architecture. Leave null for a release without
@@ -40,30 +40,30 @@ export const RELEASE = {
   windows: {
     x64: {
       installer: {
-        file: "Kant-Setup-0.7.3-x64.exe",
-        url: `${releaseBase}/Kant-Setup-0.7.3-x64.exe`,
+        file: "Kant-Setup-0.7.4-x64.exe",
+        url: `${releaseBase}/Kant-Setup-0.7.4-x64.exe`,
         size: "128 MB",
-        sha256: "babd967205aad9f8484822acf612027457b3ae0530973fe22cabfc8b28560150",
+        sha256: "530de00e8b05e249f86c81bff67c42ce5da10861aa6aa2cdb53da938811f2878",
       },
       portable: {
-        file: "Kant-0.7.3-x64-portable.exe",
-        url: `${releaseBase}/Kant-0.7.3-x64-portable.exe`,
+        file: "Kant-0.7.4-x64-portable.exe",
+        url: `${releaseBase}/Kant-0.7.4-x64-portable.exe`,
         size: "127 MB",
-        sha256: "3a6694129c79f3f956ab402d10dacbe7cc72fbf0c77838d0e00fab0b547033cd",
+        sha256: "f762a7fe4d9e295de041a8309bf176979bcf09e5495817de285a1d38cdb60698",
       },
     },
     arm64: {
       installer: {
-        file: "Kant-Setup-0.7.3-arm64.exe",
-        url: `${releaseBase}/Kant-Setup-0.7.3-arm64.exe`,
+        file: "Kant-Setup-0.7.4-arm64.exe",
+        url: `${releaseBase}/Kant-Setup-0.7.4-arm64.exe`,
         size: "128 MB",
-        sha256: "466f0b2d3a06a95c2b57cc0b3e9bcf6f4043f8363a2d98bdfa2440599ca2a2f8",
+        sha256: "7648a6396dc5a126e29183933c4f81bca0c942cb73dad87b2b997a2f5b5e453d",
       },
       portable: {
-        file: "Kant-0.7.3-arm64-portable.exe",
-        url: `${releaseBase}/Kant-0.7.3-arm64-portable.exe`,
+        file: "Kant-0.7.4-arm64-portable.exe",
+        url: `${releaseBase}/Kant-0.7.4-arm64-portable.exe`,
         size: "128 MB",
-        sha256: "aa12a56a6cd32a53c4586eeba34033df26c7d33cdba7707d09b83f878c3e7706",
+        sha256: "9019d6112b7c7450f12d56075657a41fc5cfbd372eb473fa81b9a23495014a2d",
       },
     },
   } as WindowsDownloads | null,
@@ -72,23 +72,23 @@ export const RELEASE = {
   // shows them as "coming later".
   mac: {
     arm64: {
-      file: "Kant-0.7.3-mac-arm64.dmg",
-      url: `${releaseBase}/Kant-0.7.3-mac-arm64.dmg`,
-      size: "136 MB",
-      sha256: "0d5307d9eef2e2dbdeeaf00e69ae7449937587e40cbb06b3c06bd6a3680e06e3",
+      file: "Kant-0.7.4-mac-arm64.dmg",
+      url: `${releaseBase}/Kant-0.7.4-mac-arm64.dmg`,
+      size: "135 MB",
+      sha256: "d4da1815d974afd173f140df96980d0f0141e0be754091da71422125b8cc68bb",
     },
     x64: {
-      file: "Kant-0.7.3-mac-x64.dmg",
-      url: `${releaseBase}/Kant-0.7.3-mac-x64.dmg`,
+      file: "Kant-0.7.4-mac-x64.dmg",
+      url: `${releaseBase}/Kant-0.7.4-mac-x64.dmg`,
       size: "141 MB",
-      sha256: "4e0b970613c1b9b9614c9d8c5781dec3e234bda979297bb870e367670d8bee8c",
+      sha256: "72b3349dcbb12f1c4cf8a3d73b650f59d242afc20f16d063252792cc09daa2c5",
     },
   } as MacDownloads | null,
   ios: {
-    file: "Kant-0.7.3.ipa",
-    url: `${releaseBase}/Kant-0.7.3.ipa`,
+    file: "Kant-0.7.4.ipa",
+    url: `${releaseBase}/Kant-0.7.4.ipa`,
     size: "2.5 MB",
-    sha256: "1c5f7faf92c476379a30c71a066bd07199cb4885cf64bbb65c6cece5566794bc",
+    sha256: "e3334219129aa68d4ab33403881987ac49b8061b65db4efeed3d12f519ebb54d",
   } as Download | null,
 };
 
