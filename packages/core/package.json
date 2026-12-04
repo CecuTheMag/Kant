@@ -1,6 +1,6 @@
 {
   "name": "@kant/core",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "description": "Kant core — identity, end-to-end encryption, groups, files and libp2p transport",
   "license": "AGPL-3.0-only",
   "type": "module",
